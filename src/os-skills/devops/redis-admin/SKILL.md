@@ -313,6 +313,10 @@ flags such as `-a`/`--pass`/`--askpass`, a password in a `-u` URI
 unexpected argument). URI schemes are matched case-insensitively, so
 `REDIS://` and `Rediss://` are accepted like `redis://` and `rediss://`.
 
+With `-3`, `redis-cli --raw` prints a RESP3 map entry as `dir /path` on
+one line. The helper consumes the single space after `dir` and preserves
+the rest of the path, including spaces and any CR before the final LF.
+
 Put `--for-df` before any connection options when capturing the path in a
 shell variable. Command substitution strips trailing newlines. An extra
 blank line in the raw reply could be part of the directory name.

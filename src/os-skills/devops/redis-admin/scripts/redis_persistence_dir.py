@@ -359,6 +359,16 @@ def _validate_directory(value: bytes) -> Tuple[int, bytes, str]:
     return EXIT_OK, value, ""
 
 
+def _uses_resp3(args: Sequence[str]) -> bool:
+    options = iter(args)
+    for option in options:
+        if option in VALUE_OPTIONS:
+            next(options, None)  # e.g. --name -3 is a client name
+        elif option == "-3":
+            return True
+    return False
+
+
 def _run(args: Sequence[str], for_df: bool) -> Tuple[int, bytes, str]:
     command = ["redis-cli"] + list(args) + ["--raw", "CONFIG", "GET", "dir"]
     try:
@@ -374,7 +384,12 @@ def _run(args: Sequence[str], for_df: bool) -> Tuple[int, bytes, str]:
         return EXIT_CLI, b"", "redis-cli timed out after %d seconds" % TIMEOUT_SECONDS
     except OSError as error:
         return EXIT_CLI, b"", "could not run redis-cli: %s" % error
-    return _decode_cli_reply(proc.stdout, proc.stderr, proc.returncode, for_df)
+    stdout = proc.stdout
+    if stdout[:4].lower() == b"dir " and _uses_resp3(args):
+        # redis-cli --raw separates RESP3 map keys and values with one
+        # space. Normalize only the separator, keeping every path byte.
+        stdout = b"dir\n" + stdout[4:]
+    return _decode_cli_reply(stdout, proc.stderr, proc.returncode, for_df)
 
 
 def main(argv: Sequence[str]) -> int:

@@ -84,6 +84,43 @@ class RedisDirEncodingTest(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
 
+    def test_resp3_raw_map_preserves_path_bytes(self) -> None:
+        path = b"/data/cache files \r"
+        for for_df, remote in ((False, False), (True, False), (True, True)):
+            with self.subTest(for_df=for_df, remote=remote):
+                result = self.run_check(
+                    b"dir " + path + b"\n",
+                    for_df=for_df,
+                    remote=remote,
+                    extra_args=("-3",),
+                )
+                self.assertEqual(result.returncode, 6 if remote else 0, result.stderr)
+                self.assertEqual(result.stdout, path + b"\n")
+
+    def test_resp3_requires_a_protocol_flag(self) -> None:
+        for args in ((), ("-2",), ("--name", "-3")):
+            with self.subTest(args=args):
+                result = self.run_check(b"dir /data\n", for_df=True, extra_args=args)
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertEqual(result.stdout, b"")
+
+    def test_resp3_retains_path_and_status_checks(self) -> None:
+        for reply, diagnostic, status, code in (
+            (b"dir ./data\n", b"", 0, 2),
+            (b"dir /data\n", b"NOAUTH required\n", 0, 3),
+            (b"dir /data\n", b"connection lost\n", 1, 5),
+            (b"dir /data", b"", 0, 5),
+            (b"dir /data\nextra\n", b"", 0, 5),
+            (b"dir /data\n\n", b"", 0, 5),
+            (b"dir /data/\xff\n", b"", 0, 5),
+        ):
+            with self.subTest(reply=reply, diagnostic=diagnostic):
+                result = self.run_check(
+                    reply, diagnostic, status, for_df=True, extra_args=("-3",)
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, b"")
+
     def test_invalid_byte_is_not_a_literal_replacement_character(self) -> None:
         literal = b"/data/\xef\xbf\xbd"
         valid = self.run_check(b"dir\n" + literal + b"\n")
