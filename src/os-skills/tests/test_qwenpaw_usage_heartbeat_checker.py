@@ -356,6 +356,28 @@ class CheckerTests(unittest.TestCase):
         self.assertIsNotNone(self.mod._parse_every("0 9 * * mon,wed")[1])
         self.assertIsNotNone(self.mod._parse_every("0 9 * * mon,")[1])
 
+    def test_cli_keeps_verdict_when_log_codec_cannot_encode_path(self) -> None:
+        root = self.root / "巡检"
+        workspace = root / "workspaces/default"
+        _write(workspace / "HEARTBEAT.md", "check mail")
+        for enabled, status, verdict in (
+            (True, 0, "Heartbeat is enabled"),
+            (False, 1, "Heartbeat will NOT run"),
+        ):
+            _write(workspace / "agent.json", json.dumps({"heartbeat": {"enabled": enabled}}))
+            for codec, label in (("ascii", r"\u5de1\u68c0"), ("utf-8", "巡检")):
+                with self.subTest(enabled=enabled, codec=codec):
+                    env = dict(os.environ, PYTHONIOENCODING=codec)
+                    env.pop("QWENPAW_HEARTBEAT_FILE", None)
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--working-dir", str(root)],
+                        env=env, capture_output=True, encoding=codec, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(label, result.stdout)
+                    self.assertIn(verdict, result.stdout)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def test_cli_exit_codes_and_read_only(self):
         before = sorted(p.name for p in self.workspace.iterdir())
         ok = subprocess.run(

@@ -308,4 +308,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # A redirected log may not be able to encode the workspace name.
+    if getattr(sys.stdout, "errors", None) in ("strict", "surrogateescape") and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
