@@ -365,6 +365,61 @@ fn resource_timeline_survives_null_pid_row() {
 }
 
 #[test]
+fn downsampling_keeps_complete_process_groups_within_the_row_budget() {
+    let (path, store) = test_store("group-downsample");
+    let minute = 60_000_000_000;
+    insert_call(&store, "call-1", 0, 5 * minute, None, None);
+    insert_call(&store, "call-2", 0, 5 * minute, None, None);
+    store
+        .conn
+        .lock()
+        .expect("lock store")
+        .execute(
+            "UPDATE genai_events SET pid = 43 WHERE call_id = 'call-2'",
+            [],
+        )
+        .expect("associate a second process");
+    // Each pair straddles an integer second but the chart rounds both
+    // observations into the same bucket before summing the two PIDs.
+    let samples: Vec<_> = (1..=4)
+        .flat_map(|tick| {
+            [(42, -1_000_000, 10), (43, 1_000_000, 40)].map(|(pid, offset, cpu)| ResourceSample {
+                timestamp_ns: tick * minute + offset,
+                pid,
+                agent_name: None,
+                cpu_percent: cpu as f64,
+                memory_bytes: cpu * 10 * 1024 * 1024,
+            })
+        })
+        .collect();
+    store
+        .insert_resource_samples(&samples)
+        .expect("insert samples");
+    let query = |limit| {
+        store
+            .get_session_resource_timeline("session-1", None, None, limit)
+            .expect("query timeline")
+            .expect("known session")
+            .samples
+    };
+    assert_eq!(query(8), samples);
+    assert_eq!(query(4), [&samples[..2], &samples[4..6]].concat());
+    assert_eq!(query(1), samples[..1], "honor a sub-bucket budget");
+
+    // PID 43 exits before the fifth tick. A five-row budget now fits
+    // two complete pairs and the last observation from PID 42.
+    let mut solo = samples[6].clone();
+    solo.timestamp_ns += minute;
+    store
+        .insert_resource_samples(std::slice::from_ref(&solo))
+        .expect("insert final sample");
+    assert_eq!(query(5), [&samples[..2], &samples[4..6], &[solo]].concat());
+    assert_eq!(query(3), samples[..2], "omit a partial last bucket");
+    drop(store);
+    cleanup_store(&path);
+}
+
+#[test]
 fn query_downsamples_and_rejects_unknown_session() {
     let (path, store) = test_store("downsample");
     insert_call(&store, "call-1", 100, 1_000, None, None);
@@ -385,7 +440,15 @@ fn query_downsamples_and_rejects_unknown_session() {
         .get_session_resource_timeline("session-1", None, None, 3)
         .expect("query timeline")
         .expect("known session");
-    assert!(timeline.samples.len() <= 3);
+    assert_eq!(
+        timeline
+            .samples
+            .iter()
+            .map(|sample| sample.timestamp_ns)
+            .collect::<Vec<_>>(),
+        [100, 500, 900],
+        "single-process samples keep the existing row stride"
+    );
     assert!(
         store
             .get_session_resource_timeline("missing", None, None, 3)

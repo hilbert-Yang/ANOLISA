@@ -97,7 +97,7 @@ impl GenAISqliteStore {
             .into_iter()
             .collect();
 
-        let samples = query_samples(&conn, &pids, range_start, range_end, max_points.max(1))?;
+        let samples = query_samples(&conn, &pids, range_start, range_end, max_points)?;
         let phases = derive_phases(&calls, range_start, range_end);
         Ok(Some(SessionResourceTimeline {
             session_id: session_id.to_string(),
@@ -139,16 +139,24 @@ fn query_samples(
         rusqlite::params_from_iter(count_values),
         |row| row.get::<_, i64>(0).map(|count| count.max(0) as usize),
     )?;
-    let stride = total.max(1).div_ceil(max_points.max(1));
+    let max_points = max_points.max(1);
+    let stride = total.max(1).div_ceil(max_points);
+    // The dashboard rounds to the nearest second before summing PIDs.
+    // Striding over individual rows can select the same PID on every tick.
+    let group_number = if stride > 1 && pids.len() > 1 {
+        "DENSE_RANK() OVER (ORDER BY ROUND(timestamp_ns / 1e9))"
+    } else {
+        "ROW_NUMBER() OVER (ORDER BY timestamp_ns ASC, pid ASC)"
+    };
     let sql = format!(
-        "SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes
+        "SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes, group_num
          FROM (
              SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes,
-                    ROW_NUMBER() OVER (ORDER BY timestamp_ns ASC, pid ASC) AS row_num
+                    {group_number} AS group_num
              FROM agent_resource_samples
              WHERE {filter}
          )
-         WHERE (row_num - 1) % ?{stride_index} = 0
+         WHERE (group_num - 1) % ?{stride_index} = 0
          ORDER BY timestamp_ns ASC, pid ASC
          LIMIT ?{limit_index}"
     );
@@ -156,18 +164,37 @@ fn query_samples(
     query_values.push(rusqlite::types::Value::Integer(start_ns));
     query_values.push(rusqlite::types::Value::Integer(end_ns));
     query_values.push(rusqlite::types::Value::Integer(stride as i64));
-    query_values.push(rusqlite::types::Value::Integer(max_points.max(1) as i64));
+    // Look one row ahead to detect a partial final group.
+    query_values.push(rusqlite::types::Value::Integer(
+        max_points.saturating_add(1) as i64,
+    ));
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(rusqlite::params_from_iter(query_values), |row| {
-        Ok(ResourceSample {
+    let mut rows = statement.query(rusqlite::params_from_iter(query_values))?;
+    let mut samples = Vec::new();
+    let mut last_group = 0;
+    let mut group_start = 0;
+    while let Some(row) = rows.next()? {
+        let group: i64 = row.get(5)?;
+        if samples.len() == max_points {
+            // Keep the bounded prefix if even the first group cannot fit.
+            if group == last_group && group_start > 0 {
+                samples.truncate(group_start);
+            }
+            break;
+        }
+        if group != last_group {
+            last_group = group;
+            group_start = samples.len();
+        }
+        samples.push(ResourceSample {
             timestamp_ns: row.get(0)?,
             pid: row.get(1)?,
             agent_name: row.get(2)?,
             cpu_percent: row.get(3)?,
             memory_bytes: row.get(4)?,
-        })
-    })?;
-    rows.collect::<Result<_, _>>()
+        });
+    }
+    Ok(samples)
 }
 
 fn derive_phases(calls: &[SessionCall], range_start: i64, range_end: i64) -> Vec<SessionPhase> {
